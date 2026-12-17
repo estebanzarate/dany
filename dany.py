@@ -2,11 +2,14 @@ import argparse
 import json
 import math
 import re
+import shutil
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Iterator
+from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
 
@@ -30,6 +33,7 @@ X_HEADERS = {
 SITES = {
     "facebook": ("facebook.com", "fb.com", "fb.watch"),
     "x": ("x.com", "twitter.com"),
+    "youtube": ("youtube.com", "youtu.be", "youtube-nocookie.com"),
 }
 FB_HD_KEYS = ("browser_native_hd_url", "playable_url_quality_hd")
 FB_SD_KEYS = ("browser_native_sd_url", "playable_url")
@@ -44,6 +48,33 @@ X_TWEET_PATTERN = re.compile(r"/status(?:es)?/(\d+)")
 X_MEDIA_PATTERN = re.compile(r"/(?:video|photo)/(\d+)")
 X_RESOLUTION_PATTERN = re.compile(r"/(\d+x\d+)/")
 X_LINK_PATTERN = re.compile(r"https?://\S+")
+YT_CLIENT_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+)
+YT_CLIENT_CONTEXT = {
+    "clientName": "VISIONOS",
+    "clientVersion": "1.02",
+    "deviceMake": "Apple",
+    "deviceModel": "RealityDevice17,1",
+    "userAgent": YT_CLIENT_USER_AGENT,
+    "osName": "visionOS",
+    "osVersion": "26.5.23O471",
+    "hl": "en",
+    "timeZone": "UTC",
+    "utcOffsetMinutes": 0,
+}
+YT_CLIENT_ID = "101"
+YT_API_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+YT_WATCH_URL = "https://www.youtube.com/watch?v={}"
+YT_THUMBNAIL_URL = "https://i.ytimg.com/vi/{}/hqdefault.jpg"
+YT_VIDEO_ID_PATTERN = re.compile(r"[\w-]{11}")
+YT_PATH_ID_PATTERN = re.compile(r"/(?:shorts|embed|live|v)/([\w-]{11})")
+YT_VISITOR_PATTERN = re.compile(r'"(?:VISITOR_DATA|visitorData)"\s*:\s*"([^"]+)"')
+YT_CODEC_PATTERN = re.compile(r'codecs="([^".]+)')
+YT_CODEC_RANK = {"avc1": 2, "av01": 1}
+YT_CHUNK_SIZE = 10 << 20
+BLOCK_SIZE = 64 * 1024
 DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 TIMEOUT = 30
 CHUNK_SIZE = 64 * 1024
@@ -602,22 +633,401 @@ def x_download(options: argparse.Namespace) -> list[Path]:
     return save_all(targets, X_HEADERS)
 
 
+@dataclass(frozen=True)
+class YtChoice:
+    """A downloadable YouTube quality: one video stream and, if separate, its audio."""
+
+    height: int
+    video: dict
+    audio: dict | None
+
+
+def yt_parse_link(url: str) -> str:
+    """Return the video ID found in a YouTube link."""
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").lower() == "youtu.be":
+        candidate = parsed.path.lstrip("/")[:11]
+    elif path_match := YT_PATH_ID_PATTERN.search(parsed.path):
+        candidate = path_match.group(1)
+    else:
+        candidate = (urllib.parse.parse_qs(parsed.query).get("v") or [""])[0]
+
+    if not YT_VIDEO_ID_PATTERN.fullmatch(candidate):
+        raise ValueError("No video ID found in the link")
+
+    return candidate
+
+
+def yt_height_limit(quality: str | None) -> int | None:
+    """Convert the -q value into a maximum height, or None for the best quality."""
+    return None if quality in (None, "best") else int(quality)
+
+
+def yt_fetch_visitor_data(video_id: str) -> str | None:
+    """Return the visitor identifier of the watch page, if it can be read."""
+    request = urllib.request.Request(
+        YT_WATCH_URL.format(video_id),
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            html = response.read().decode("utf-8", errors="replace")
+    except (OSError, HTTPException):
+        return None
+
+    match = YT_VISITOR_PATTERN.search(html)
+    return match.group(1) if match else None
+
+
+def yt_fetch_player(video_id: str, visitor_data: str | None) -> dict:
+    """Return the player response that lists the streams of a video."""
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": YT_CLIENT_USER_AGENT,
+        "Origin": "https://www.youtube.com",
+        "X-YouTube-Client-Name": YT_CLIENT_ID,
+        "X-YouTube-Client-Version": YT_CLIENT_CONTEXT["clientVersion"],
+    }
+    if visitor_data:
+        headers["X-Goog-Visitor-Id"] = visitor_data
+
+    body = {
+        "context": {"client": YT_CLIENT_CONTEXT},
+        "videoId": video_id,
+        "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+    }
+    request = urllib.request.Request(
+        YT_API_URL, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)
+
+
+def yt_load_player(video_id: str) -> dict:
+    """Return a validated player response, or raise if the video is not playable."""
+    player = yt_fetch_player(video_id, yt_fetch_visitor_data(video_id))
+    status = player.get("playabilityStatus") or {}
+    if status.get("status") != "OK":
+        reason = status.get("reason") or status.get("status") or "unknown reason"
+        raise RuntimeError(
+            f"The video is not available: {reason}. "
+            "Private, age-restricted and made-for-kids videos are not supported"
+        )
+
+    if (player.get("videoDetails") or {}).get("isLive"):
+        raise RuntimeError("Live streams are not supported")
+
+    streaming = player.get("streamingData") or {}
+    if not streaming.get("adaptiveFormats") and not streaming.get("formats"):
+        raise RuntimeError("YouTube returned no streams for this video")
+
+    return player
+
+
+def yt_stream_formats(player: dict) -> list[dict]:
+    """Return the MP4 streams that have a direct download URL."""
+    streaming = player["streamingData"]
+    formats = (streaming.get("formats") or []) + (streaming.get("adaptiveFormats") or [])
+    found = [
+        fmt for fmt in formats if fmt.get("url") and "mp4" in (fmt.get("mimeType") or "")
+    ]
+    if not found:
+        raise RuntimeError("YouTube returned no MP4 streams with a direct URL")
+
+    return found
+
+
+def yt_video_rank(fmt: dict) -> tuple[int, int]:
+    """Rank a video stream by codec compatibility and bitrate."""
+    codec = YT_CODEC_PATTERN.search(fmt.get("mimeType") or "")
+    return YT_CODEC_RANK.get(codec.group(1) if codec else "", 0), int(fmt.get("bitrate") or 0)
+
+
+def yt_best_audio(formats: list[dict]) -> dict | None:
+    """Return the highest bitrate audio-only stream."""
+    audio = [fmt for fmt in formats if fmt["mimeType"].startswith("audio/")]
+    return max(audio, key=lambda fmt: int(fmt.get("bitrate") or 0), default=None)
+
+
+def yt_build_choices(formats: list[dict]) -> dict[int, YtChoice]:
+    """Return the available qualities indexed by video height."""
+    audio = yt_best_audio(formats)
+    videos = [fmt for fmt in formats if fmt["mimeType"].startswith("video/")]
+
+    separate: dict[int, dict] = {}
+    for fmt in videos:
+        height = int(fmt.get("height") or 0)
+        if height and not fmt.get("audioQuality"):
+            current = separate.get(height)
+            if current is None or yt_video_rank(fmt) > yt_video_rank(current):
+                separate[height] = fmt
+
+    choices = (
+        {height: YtChoice(height, fmt, audio) for height, fmt in separate.items()}
+        if audio
+        else {}
+    )
+    for fmt in videos:
+        height = int(fmt.get("height") or 0)
+        if height and fmt.get("audioQuality"):
+            choices[height] = YtChoice(height, fmt, None)
+
+    if not choices:
+        raise RuntimeError("No video qualities available")
+
+    return choices
+
+
+def yt_select_choice(choices: dict[int, YtChoice], limit: int | None) -> YtChoice:
+    """Return the highest quality that does not exceed the limit."""
+    heights = sorted(height for height in choices if limit is None or height <= limit)
+    if not heights:
+        available = ", ".join(f"{height}p" for height in sorted(choices))
+        raise RuntimeError(f"No quality up to {limit}p. Available: {available}")
+
+    return choices[heights[-1]]
+
+
+def yt_choose_for_download(
+    choices: dict[int, YtChoice], limit: int | None, has_ffmpeg: bool
+) -> YtChoice:
+    """Return the quality to download, falling back when FFmpeg is missing."""
+    best = yt_select_choice(choices, limit)
+    if best.audio is None or has_ffmpeg:
+        return best
+
+    playable = {height: choice for height, choice in choices.items() if choice.audio is None}
+    if not playable:
+        raise RuntimeError(
+            f"FFmpeg is required to merge video and audio at {best.height}p and was not found"
+        )
+
+    fallback = yt_select_choice(playable, limit)
+    print(
+        f"FFmpeg not found: downloading {fallback.height}p instead of {best.height}p",
+        file=sys.stderr,
+    )
+    return fallback
+
+
+def yt_format_size(fmt: dict, other: dict | None = None) -> str:
+    """Return the combined size of one or two streams."""
+    total = sum(int(item.get("contentLength") or 0) for item in (fmt, other) if item)
+    return f"{total / 1_000_000:.1f} MB" if total else "unknown"
+
+
+def yt_read_into(url: str, file, done: int, total: int) -> int:
+    """Append the content of a URL to an open file and return the bytes written."""
+    request = urllib.request.Request(url, headers={"User-Agent": YT_CLIENT_USER_AGENT})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        while block := response.read(BLOCK_SIZE):
+            file.write(block)
+            done += len(block)
+            show_progress(done, total)
+
+    return done
+
+
+def yt_save(url: str, path: Path, size: int = 0) -> None:
+    """Download a file in ranges, keeping the target path only if it is complete."""
+    partial = path.with_name(path.name + ".part")
+    done = 0
+    with partial.open("wb") as file:
+        if size:
+            for start in range(0, size, YT_CHUNK_SIZE):
+                end = min(start + YT_CHUNK_SIZE, size) - 1
+                separator = "&" if "?" in url else "?"
+                done = yt_read_into(f"{url}{separator}range={start}-{end}", file, done, size)
+        else:
+            done = yt_read_into(url, file, done, size)
+    print(file=sys.stderr)
+
+    if size and done != size:
+        raise OSError("Incomplete download")
+
+    partial.replace(path)
+
+
+def yt_save_stream(fmt: dict, path: Path) -> None:
+    """Download one stream described by the player response."""
+    yt_save(fmt["url"], path, int(fmt.get("contentLength") or 0))
+
+
+def yt_merge(video: Path, audio: Path, target: Path, ffmpeg: str) -> None:
+    """Combine a video and an audio file into one MP4 without re-encoding."""
+    result = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", str(video), "-i", str(audio),
+         "-c", "copy", "-movflags", "+faststart", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed: {result.stderr.strip()}")
+
+
+def yt_thumbnail_url(player: dict, video_id: str) -> str:
+    """Return the URL of the largest cover image."""
+    thumbnails = (player.get("videoDetails") or {}).get("thumbnail", {}).get("thumbnails") or []
+    best = max(thumbnails, key=lambda item: int(item.get("width") or 0), default=None)
+    return best["url"] if best and best.get("url") else YT_THUMBNAIL_URL.format(video_id)
+
+
+def yt_inspect(url: str) -> None:
+    """Print what YouTube returns for a link and save it for analysis."""
+    video_id = yt_parse_link(url)
+    print(f"Video ID: {video_id}")
+
+    visitor_data = yt_fetch_visitor_data(video_id)
+    print(f"Visitor data: {'found' if visitor_data else 'not found'}")
+
+    player = yt_fetch_player(video_id, visitor_data)
+    status = player.get("playabilityStatus") or {}
+    print(f"Status: {status.get('status')} {status.get('reason') or ''}".rstrip())
+
+    streaming = player.get("streamingData") or {}
+    formats = (streaming.get("formats") or []) + (streaming.get("adaptiveFormats") or [])
+    direct = sum(1 for fmt in formats if fmt.get("url"))
+    print(f"Streams: {len(formats)} ({direct} with direct URL)")
+    for fmt in formats:
+        print(
+            f"  itag {fmt.get('itag')}: {fmt.get('mimeType')} "
+            f"{fmt.get('qualityLabel') or fmt.get('audioQuality') or ''} "
+            f"{'url' if fmt.get('url') else 'no url'}"
+        )
+
+    path = Path(f"youtube_{video_id}.json")
+    path.write_text(json.dumps(player, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Data saved: {path}")
+
+
+def yt_print_option(option: str, description: str, available: str, size: str = "") -> None:
+    """Print one row of the YouTube options summary."""
+    row = f"{option:<9}{description:<34}{available:<20}{size}"
+    print(row.rstrip())
+
+
+def yt_list_options(url: str) -> None:
+    """Print a summary of what can be downloaded from a YouTube video."""
+    video_id = yt_parse_link(url)
+    player = yt_load_player(video_id)
+    details = player.get("videoDetails") or {}
+    formats = yt_stream_formats(player)
+    choices = yt_build_choices(formats)
+    audio = yt_best_audio(formats)
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+
+    print(f"Title:     {short_title(details.get('title'))}")
+    print(f"Author:    {details.get('author') or 'unknown'}")
+    print(f"Duration:  {format_duration(int(details.get('lengthSeconds') or 0) or None)}")
+    print(f"FFmpeg:    {'found' if has_ffmpeg else 'not found'}")
+    print(f"\n{'Option':<9}{'Description':<34}{'Available':<20}Size")
+
+    for height in sorted(choices, reverse=True):
+        choice = choices[height]
+        if choice.audio is None:
+            status, description = "yes", f"Video {height}p with audio"
+        else:
+            status = "yes" if has_ffmpeg else "needs FFmpeg"
+            description = f"Video {height}p, merged with audio"
+        yt_print_option(
+            f"-q {height}", description, status, yt_format_size(choice.video, choice.audio)
+        )
+
+    if audio:
+        yt_print_option("-a", "Download only the audio", "yes (M4A)", yt_format_size(audio))
+    yt_print_option("-t", "Also save the cover image", "yes (JPG)")
+
+
+def yt_download(options: argparse.Namespace) -> list[Path]:
+    """Download the requested files of a YouTube video and return their paths."""
+    video_id = yt_parse_link(options.url)
+    player = yt_load_player(video_id)
+    formats = yt_stream_formats(player)
+    details = player.get("videoDetails") or {}
+
+    if options.filename is not None:
+        stem = custom_stem(options.filename)
+    else:
+        title = details.get("title") if options.name else None
+        stem = file_stem(title, video_id, "youtube")
+    options.output.mkdir(parents=True, exist_ok=True)
+
+    saved: list[Path] = []
+    if options.audio:
+        audio = yt_best_audio(formats)
+        if not audio:
+            raise RuntimeError("No audio stream available")
+        path = options.output / f"{stem}.m4a"
+        yt_save_stream(audio, path)
+        saved.append(path)
+    else:
+        ffmpeg = shutil.which("ffmpeg")
+        choice = yt_choose_for_download(
+            yt_build_choices(formats), yt_height_limit(options.quality), ffmpeg is not None
+        )
+        path = options.output / f"{stem}.mp4"
+        if choice.audio is None:
+            yt_save_stream(choice.video, path)
+        else:
+            video_part = options.output / f"{stem}.video.mp4"
+            audio_part = options.output / f"{stem}.audio.m4a"
+            try:
+                yt_save_stream(choice.video, video_part)
+                yt_save_stream(choice.audio, audio_part)
+                yt_merge(video_part, audio_part, path, ffmpeg)
+            finally:
+                video_part.unlink(missing_ok=True)
+                audio_part.unlink(missing_ok=True)
+        saved.append(path)
+
+    if options.thumbnail:
+        path = options.output / f"{stem}.jpg"
+        yt_save(yt_thumbnail_url(player, video_id), path)
+        saved.append(path)
+
+    return saved
+
+
+def validate_options(site: str, options: argparse.Namespace) -> None:
+    """Reject options that the selected site does not support."""
+    if site != "facebook" and options.subtitles:
+        raise ValueError("-s is only available for Facebook links")
+    if site == "x" and options.audio:
+        raise ValueError("-a is only available for Facebook and YouTube links")
+
+    quality = options.quality
+    if quality is None:
+        return
+    if site == "youtube":
+        if quality != "best" and not (quality.isdigit() and int(quality) >= 1):
+            raise ValueError("-q for YouTube must be 'best' or a height such as 720")
+    elif quality not in ("hd", "sd"):
+        raise ValueError("-q for Facebook and X must be hd or sd")
+
+
 HANDLERS = {
     "facebook": (fb_inspect, fb_list_options, fb_download),
     "x": (x_inspect, x_list_options, x_download),
+    "youtube": (yt_inspect, yt_list_options, yt_download),
 }
 
 
 def parse_args() -> argparse.Namespace:
     """Parse the command line arguments."""
-    parser = argparse.ArgumentParser(description="Download videos from Facebook and X.")
+    parser = argparse.ArgumentParser(description="Download videos from Facebook, X and YouTube.")
     parser.add_argument("url", help="link to the video or post")
     parser.add_argument("-i", dest="info", action="store_true", help="show page data only")
     parser.add_argument("-l", dest="list", action="store_true", help="list available options")
     media = parser.add_mutually_exclusive_group()
-    media.add_argument("-q", dest="quality", choices=("hd", "sd"), help="video quality")
     media.add_argument(
-        "-a", dest="audio", action="store_true", help="audio only (M4A, Facebook only)"
+        "-q",
+        dest="quality",
+        help="quality: hd or sd (Facebook, X); best or a height such as 720 (YouTube)",
+    )
+    media.add_argument(
+        "-a", dest="audio", action="store_true", help="audio only (M4A, not available on X)"
     )
     parser.add_argument("-o", dest="output", type=Path, default=Path("."), help="output folder")
     naming = parser.add_mutually_exclusive_group()
@@ -636,8 +1046,7 @@ def main() -> int:
 
     try:
         site = detect_site(options.url)
-        if site == "x" and (options.audio or options.subtitles):
-            raise ValueError("-a and -s are only available for Facebook links")
+        validate_options(site, options)
 
         inspect, list_options, download = HANDLERS[site]
         if options.info:
